@@ -114,17 +114,14 @@ final class DownloadsPanelController {
     }
 
     private func show(relativeTo view: NSView) {
-        VolumePanelController.shared.hide()
-        WiFiPanelController.shared.hide()
+        TrashPanelController.shared.hide()
         hide()
         guard let window = view.window else { return }
 
         let width: CGFloat = 340
         let height: CGFloat = 420
         let content = DownloadsPanelView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        content.onOpenInFinder = { [weak self] in
-            let url = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
+        content.onOpenInFinder = { [weak self] url in
             NSWorkspace.shared.open(url)
             self?.hide()
         }
@@ -232,20 +229,32 @@ final class DownloadsPanelController {
     }
 }
 
+/// One directory listing entry — carries `isDirectory` alongside the URL so
+/// activation logic doesn't need to re-stat the filesystem on every click.
+private struct DownloadEntry {
+    let url: URL
+    let isDirectory: Bool
+}
+
 final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
-    var onOpenInFinder: (() -> Void)?
+    var onOpenInFinder: ((URL) -> Void)?
     var onFileOpened: (() -> Void)?
     var onRequestClose: (() -> Void)?
     var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
 
+    private let titleLabel = NSTextField(labelWithString: "Downloads")
+    private let backButton = NSButton()
     private let searchField = NSSearchField()
     private let scroll = NSScrollView()
     private let stack = NSStackView()
     private var folderWatcher: DispatchSourceFileSystemObject?
     private var folderFD: Int32 = -1
-    private var allFiles: [URL] = []
-    private var filteredFiles: [URL] = []
+    private var allFiles: [DownloadEntry] = []
+    private var filteredFiles: [DownloadEntry] = []
+    private lazy var currentURL: URL = downloadsURL()
+    private var backStack: [URL] = []
+    private var isAtRoot: Bool { backStack.isEmpty }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -266,10 +275,25 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
         tint.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
         addSubview(tint, positioned: .above, relativeTo: effect)
 
-        let title = NSTextField(labelWithString: "Downloads")
-        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        title.textColor = .labelColor
-        title.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
+        backButton.bezelStyle = .inline
+        backButton.isBordered = false
+        backButton.target = self
+        backButton.action = #selector(goBack)
+        backButton.toolTip = "Back"
+        backButton.isHidden = true
+        backButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerStack = NSStackView(views: [backButton, titleLabel])
+        headerStack.orientation = .horizontal
+        headerStack.spacing = 6
+        headerStack.alignment = .centerY
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
 
         let openButton = NSButton(title: "Open in Finder", target: self, action: #selector(openFinder))
         openButton.bezelStyle = .inline
@@ -287,7 +311,7 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
         searchField.action = #selector(searchChanged(_:))
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(title)
+        addSubview(headerStack)
         addSubview(openButton)
         addSubview(searchField)
 
@@ -316,15 +340,17 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
         scroll.documentView = document
 
         NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            title.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            headerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            headerStack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            headerStack.trailingAnchor.constraint(lessThanOrEqualTo: openButton.leadingAnchor, constant: -8),
+            backButton.widthAnchor.constraint(equalToConstant: 14),
 
             openButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            openButton.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            openButton.centerYAnchor.constraint(equalTo: headerStack.centerYAnchor),
 
             searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            searchField.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
+            searchField.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 10),
             searchField.heightAnchor.constraint(equalToConstant: 28),
 
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
@@ -362,7 +388,16 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
     }
 
     @objc private func openFinder() {
-        onOpenInFinder?()
+        onOpenInFinder?(currentURL)
+    }
+
+    @objc private func goBack() {
+        guard let previous = backStack.popLast() else { return }
+        currentURL = previous
+        searchField.stringValue = ""
+        updateHeader()
+        reloadFromDisk()
+        startWatching()
     }
 
     @objc private func searchChanged(_ sender: NSSearchField) {
@@ -378,6 +413,8 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
             if !searchField.stringValue.isEmpty {
                 searchField.stringValue = ""
                 applyFilter()
+            } else if !isAtRoot {
+                goBack()
             } else {
                 onRequestClose?()
             }
@@ -392,8 +429,42 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
 
     private func openFirstResult() {
         guard let first = filteredFiles.first else { return }
-        NSWorkspace.shared.open(first)
-        onFileOpened?()
+        activate(first)
+    }
+
+    /// Navigate into a folder in-place, or open a file with its default app.
+    private func activate(_ entry: DownloadEntry) {
+        if entry.isDirectory {
+            navigate(to: entry.url)
+        } else {
+            NSWorkspace.shared.open(entry.url)
+            onFileOpened?()
+        }
+    }
+
+    private func navigate(to url: URL) {
+        backStack.append(currentURL)
+        currentURL = url
+        searchField.stringValue = ""
+        updateHeader()
+        reloadFromDisk()
+        startWatching()
+    }
+
+    private func updateHeader() {
+        titleLabel.stringValue = isAtRoot ? "Downloads" : currentURL.lastPathComponent
+        backButton.isHidden = isAtRoot
+    }
+
+    private func delete(_ entry: DownloadEntry) {
+        var resultingItemURL: NSURL?
+        do {
+            try FileManager.default.trashItem(at: entry.url, resultingItemURL: &resultingItemURL)
+            if let trashedURL = resultingItemURL as URL? {
+                TrashOriginStore.record(trashedURL: trashedURL, originalURL: entry.url)
+            }
+        } catch {}
+        reloadFromDisk()
     }
 
     private func downloadsURL() -> URL {
@@ -402,7 +473,7 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
     }
 
     private func reloadFromDisk() {
-        let url = downloadsURL()
+        let url = currentURL
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey, .nameKey]
         let files = (try? fm.contentsOfDirectory(
@@ -411,9 +482,13 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
             options: [.skipsHiddenFiles]
         )) ?? []
 
-        allFiles = files.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        let entries = files.map { fileURL in
+            let isDirectory = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            return DownloadEntry(url: fileURL, isDirectory: isDirectory)
+        }
+        allFiles = entries.sorted { a, b in
+            let da = (try? a.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return da > db
         }
         applyFilter()
@@ -430,14 +505,16 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
             filteredFiles = allFiles
         } else {
             let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init)
-            filteredFiles = allFiles.filter { url in
-                let name = url.lastPathComponent
+            filteredFiles = allFiles.filter { entry in
+                let name = entry.url.lastPathComponent
                 return tokens.allSatisfy { name.localizedCaseInsensitiveContains($0) }
             }
         }
 
         if filteredFiles.isEmpty {
-            let message = allFiles.isEmpty ? "No downloads yet" : "No matches"
+            let message = allFiles.isEmpty
+                ? (isAtRoot ? "No downloads yet" : "This folder is empty")
+                : "No matches"
             let empty = NSTextField(labelWithString: message)
             empty.font = NSFont.systemFont(ofSize: 13)
             empty.textColor = .secondaryLabelColor
@@ -459,14 +536,16 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
         // Cap the unfiltered list for responsiveness; show every match when searching.
         let displayed = query.isEmpty ? Array(filteredFiles.prefix(150)) : filteredFiles
         let rowWidth = max(bounds.width - 16, 300)
-        for fileURL in displayed {
-            let row = DownloadsFileRow(url: fileURL, width: rowWidth)
-            row.onOpen = { [weak self] url in
-                NSWorkspace.shared.open(url)
-                self?.onFileOpened?()
+        for entry in displayed {
+            let row = DownloadsFileRow(entry: entry, width: rowWidth)
+            row.onOpen = { [weak self] in
+                self?.activate(entry)
             }
-            row.onReveal = { url in
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+            row.onReveal = {
+                NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+            }
+            row.onDelete = { [weak self] in
+                self?.delete(entry)
             }
             row.onDragBegan = { [weak self] in self?.onDragBegan?() }
             row.onDragEnded = { [weak self] in self?.onDragEnded?() }
@@ -477,7 +556,7 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
 
     private func startWatching() {
         stopWatching()
-        let path = downloadsURL().path
+        let path = currentURL.path
         folderFD = open(path, O_EVTONLY)
         guard folderFD >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -506,34 +585,55 @@ final class DownloadsPanelView: NSView, NSSearchFieldDelegate {
 
 private final class DownloadsFileRow: NSView, NSDraggingSource {
     let url: URL
-    var onOpen: ((URL) -> Void)?
-    var onReveal: ((URL) -> Void)?
+    let isDirectory: Bool
+    var onOpen: (() -> Void)?
+    var onReveal: (() -> Void)?
+    var onDelete: (() -> Void)?
     var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
 
+    private let deleteButton = NSButton()
     private var tracking: NSTrackingArea?
     private var mouseDownPoint: NSPoint?
     private var didStartDrag = false
 
-    init(url: URL, width: CGFloat) {
-        self.url = url
+    init(entry: DownloadEntry, width: CGFloat) {
+        self.url = entry.url
+        self.isDirectory = entry.isDirectory
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 40))
         wantsLayer = true
         layer?.cornerRadius = 4
-        toolTip = "Double-click to open · ⌘-double-click to reveal in Finder · Drag to copy"
 
-        let icon = NSImageView(frame: NSRect(x: 8, y: 4, width: 28, height: 28))
+        let icon = NSImageView(frame: NSRect(x: 8, y: 6, width: 28, height: 28))
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.image = NSWorkspace.shared.icon(forFile: url.path)
         addSubview(icon)
 
+        let nameWidth = width - 56 - (entry.isDirectory ? 18 : 0) - 24
         let name = NSTextField(labelWithString: url.lastPathComponent)
         name.font = NSFont.systemFont(ofSize: 13)
         name.textColor = .labelColor
         name.lineBreakMode = .byTruncatingMiddle
-        name.toolTip = url.path
-        name.frame = NSRect(x: 44, y: 10, width: width - 56, height: 20)
+        name.frame = NSRect(x: 44, y: 10, width: max(nameWidth, 60), height: 20)
         addSubview(name)
+
+        if entry.isDirectory {
+            let chevron = NSImageView(frame: NSRect(x: width - 48, y: 13, width: 14, height: 14))
+            chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Open folder")
+            chevron.contentTintColor = .tertiaryLabelColor
+            chevron.imageScaling = .scaleProportionallyUpOrDown
+            addSubview(chevron)
+        }
+
+        deleteButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete")
+        deleteButton.bezelStyle = .inline
+        deleteButton.isBordered = false
+        deleteButton.contentTintColor = .secondaryLabelColor
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteTapped)
+        deleteButton.isHidden = true
+        deleteButton.frame = NSRect(x: width - 26, y: 9, width: 22, height: 22)
+        addSubview(deleteButton)
 
         heightAnchor.constraint(equalToConstant: 40).isActive = true
     }
@@ -554,10 +654,16 @@ private final class DownloadsFileRow: NSView, NSDraggingSource {
 
     override func mouseEntered(with event: NSEvent) {
         layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        deleteButton.isHidden = false
     }
 
     override func mouseExited(with event: NSEvent) {
         layer?.backgroundColor = NSColor.clear.cgColor
+        deleteButton.isHidden = true
+    }
+
+    @objc private func deleteTapped() {
+        onDelete?()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -592,9 +698,9 @@ private final class DownloadsFileRow: NSView, NSDraggingSource {
         // Finder-style: open on double-click only (single-click is for drag/select).
         guard event.clickCount >= 2 else { return }
         if event.modifierFlags.contains(.command) {
-            onReveal?(url)
+            onReveal?()
         } else {
-            onOpen?(url)
+            onOpen?()
         }
     }
 
