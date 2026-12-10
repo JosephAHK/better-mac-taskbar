@@ -356,8 +356,7 @@ final class TaskbarContentView: NSView {
         items.dropFirst(visibleCount).map { item in
             switch item {
             case .window(let info):
-                let icon = NSRunningApplication(processIdentifier: info.pid)?.icon
-                    ?? info.bundleID.flatMap { PinManager.icon(forBundleID: $0) }
+                let icon = AppIcons.icon(pid: info.pid, bundleID: info.bundleID)
                 return TaskOverflowButtonView.Entry(title: info.displayTitle, icon: icon, isActive: info.isActive) {
                     WindowManager.shared.activateWindow(info)
                 }

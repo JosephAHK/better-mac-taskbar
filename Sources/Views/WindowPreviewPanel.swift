@@ -503,8 +503,7 @@ private final class WindowPreviewCard: NSView {
         wantsLayer = true
         layer?.cornerRadius = 5
 
-        let icon = NSRunningApplication(processIdentifier: info.pid)?.icon
-            ?? info.bundleID.flatMap { PinManager.icon(forBundleID: $0) }
+        let icon = AppIcons.icon(pid: info.pid, bundleID: info.bundleID)
         let headerY = bounds.height - Self.headerHeight
 
         iconView.image = icon

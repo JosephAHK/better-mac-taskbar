@@ -148,7 +148,6 @@ final class TaskButtonView: NSView, TaskbarOrderable {
     private func setup() {
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 3
         addSubview(iconView)
 
         titleLabel.font = NSFont.systemFont(ofSize: 12)
@@ -156,11 +155,7 @@ final class TaskButtonView: NSView, TaskbarOrderable {
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
 
-        if let app = NSRunningApplication(processIdentifier: windowInfo.pid) {
-            iconView.image = app.icon
-        } else if let bid = windowInfo.bundleID {
-            iconView.image = PinManager.icon(forBundleID: bid)
-        }
+        iconView.image = AppIcons.icon(pid: windowInfo.pid, bundleID: windowInfo.bundleID)
 
         underline.wantsLayer = true
         underline.layer?.cornerRadius = 1

@@ -337,8 +337,7 @@ private final class WindowSwitcherView: NSView {
         var index = 0
         for (groupIndex, group) in groups.enumerated() {
             guard let first = group.first else { continue }
-            let icon = NSRunningApplication(processIdentifier: first.pid)?.icon
-                ?? first.bundleID.flatMap { PinManager.icon(forBundleID: $0) }
+            let icon = AppIcons.icon(pid: first.pid, bundleID: first.bundleID)
             let groupView = WindowSwitcherGroupView(
                 frame: layout.groupFrames[groupIndex],
                 icon: icon,
